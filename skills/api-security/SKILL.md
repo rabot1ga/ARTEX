@@ -15,6 +15,14 @@ Attribution: adapted from the `api-security` playbook of [zhaoxuya520/reverse-sk
 - Do not exfiltrate real user data to prove a BOLA. One record you are authorized to touch, or your own second account, is sufficient evidence.
 - Destructive payloads (deletion, mass assignment on write endpoints) only against accounts and resources created for the test.
 - Every confirmed finding needs a replayable artifact: the exact request, the exact response, and the authorization context that produced it.
+- **Slow / local link**: active API testing sends many requests, so a slow or
+  metered link makes broad sweeps a stall. Narrow each test to the single
+  request that proves the point (one record, one parameter, one boundary) and
+  raise per-request timeouts. Prefer the fewest payloads that demonstrate the
+  flaw — a measured "3 of 20 payloads" result costs far less than a full
+  matrix that times out. On connection refused/timeout, stop that endpoint,
+  record the block, and verify scope/egress before retrying; do not widen to a
+  larger sweep competing for the same link.
 
 ## Phase checklists
 

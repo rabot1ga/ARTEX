@@ -48,6 +48,12 @@ func (s *Server) startTaskEngine(t *Task) {
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "round 0 goal decomposition"})
+	// Deterministic baseline recon runs BEFORE goal decomposition so the
+	// decomposer sees the basic reconnaissance (nmap, ffuf, whatweb,
+	// subfinder, sherlock) already in the graph and can build on it instead
+	// of planning redundant basic-recon goals. It is deterministic — no LLM
+	// call, no token cost — and fail-soft/time-boxed.
+	s.engine.baselineRecon(ctx, t)
 	goals, err := s.createGoals(ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})

@@ -11,11 +11,120 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
 FROM debian:bookworm-slim
+# Baseline-recon arsenal: ffuf (directory fuzz) and subfinder (passive
+# subdomains) are downloaded from pinned GitHub releases with verified
+# SHA-256, the same way the panel image fetches them. They back the
+# deterministic baseline recon that runs at task creation without the LLM.
+ARG FFUF_VERSION=v2.3.0
+ARG FFUF_SHA256_AMD64=b2a3c725fcb9da175159682f54d6e9149f2905b00d84d155e7efc5d599975ceb
+ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa22ae4e8
+ARG SUBFINDER_VERSION=v2.17.0
+ARG SUBFINDER_SHA256_AMD64=a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37
+ARG SUBFINDER_SHA256_ARM64=24913d49dddc1d3a5e99a4a7580da5be980959b9415b96f52c4f7f4124392190
+# Web arsenal (Phase 1): gobuster, nikto, whatweb, wpscan via apt; arjun via
+# pip (no Debian package); jwt-tool via git (not on PyPI — ticarpi/jwt-tool
+# is a single-script repo). wpscan pulls Ruby — heavy but required for
+# WordPress enumeration. Wordlists are small (dirb + wordlists); SecLists
+# is intentionally not baked (multi-GB) — the web-recon skill documents how
+# to fetch a pinned subset at task time when egress allows it.
+# TODO: pin jwt-tool to a commit hash once the upstream tag is confirmed
+# (same pattern as sqlmap in the panel Dockerfile).
+# AD arsenal (Phase 2): impacket-scripts, ldap-utils, smbclient via apt;
+# bloodhound and smbmap via pip (pinned); netexec, enum4linux-ng via pip
+# from GitHub (not on PyPI); evil-winrm via gem (Ruby, already pulled by
+# wpscan). Responder is intentionally NOT baked — see ad-recon skill
+# (isolated lab only, never in the shared worker image).
+# Password-audit arsenal (Phase 3): hydra, john, hashcat via apt; rockyou
+# baked pinned (single list, ~50 MB tarball — SecLists as a whole is
+# multi-GB and stays out of the image).
+# OSINT arsenal (Phase 4): passive-only tools — theHarvester (pinned tag
+# 4.7.1 from GitHub; the PyPI 0.0.1 is a library without a CLI and the 4.x
+# line needs Python >=3.12, so 4.7.1 is the last line compatible with the
+# worker's Python 3.11), sherlock-project, maigret, holehe, h8mail,
+# sublist3r via pip (pinned). These never touch the target: they query
+# third-party sources about in-scope identities.
+# TODO: pin netexec, enum4linux-ng and evil-winrm to commit hashes/tags.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps; \
+      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd unzip \
+      nmap openssh-client perl python3 python3-pip python3-dev procps \
+      build-essential \
+      gobuster nikto whatweb wpscan wordlists dirb \
+      impacket-scripts ldap-utils smbclient \
+      samba-common-bin \
+      hydra john hashcat; \
+    pip install --no-cache-dir --break-system-packages \
+      arjun==2.2.7 \
+      bloodhound==1.9.0 \
+      smbmap==1.10.8 \
+      sherlock-project==0.16.2 \
+      maigret==0.6.7 \
+      holehe==1.61 \
+      h8mail==2.5.6 \
+      sublist3r==1.0; \
+    pip install --no-cache-dir --break-system-packages \
+      "git+https://github.com/laramies/theHarvester@4.7.1"; \
+    pip install --no-cache-dir --break-system-packages \
+      "git+https://github.com/Pennyw0rth/NetExec" \
+      "git+https://github.com/cddmp/enum4linux-ng"; \
+    gem install --no-document evil-winrm; \
+    git clone --quiet --depth 1 https://github.com/ticarpi/jwt-tool /opt/jwt-tool; \
+    pip install --no-cache-dir --break-system-packages -r /opt/jwt-tool/requirements.txt; \
+    ln -s /opt/jwt-tool/jwt_tool.py /usr/local/bin/jwt-tool; \
+    chmod +x /usr/local/bin/jwt-tool; \
+    mkdir -p /usr/share/wordlists; \
+    git clone --quiet --depth 1 --filter=blob:none --sparse \
+      https://github.com/danielmiessler/SecLists /opt/seclists-src; \
+    cd /opt/seclists-src; \
+    git sparse-checkout set --skip-checks Passwords/Leaked-Databases/rockyou.txt.tar.gz; \
+    test "$(sha256sum Passwords/Leaked-Databases/rockyou.txt.tar.gz | cut -d' ' -f1)" = "47c070a029bcdb4cbd0e02c69fed136ef46dce4048ddbadf177daa5e885b8172"; \
+    tar -xzf Passwords/Leaked-Databases/rockyou.txt.tar.gz -C /usr/share/wordlists; \
+    test "$(sha256sum /usr/share/wordlists/rockyou.txt | cut -d' ' -f1)" = "6dfa76aa0e02303994fd1062d0ac983f0b69ece5474d85a5bba36362e19c1076"; \
+    rm -rf /opt/seclists-src; \
+    fetch() { base="$1"; asset="$2"; want="$3"; name="$4"; \
+      rm -rf /tmp/t; mkdir -p /tmp/t/x; \
+      curl -fsSL "$base/$asset" -o "/tmp/t/$asset"; \
+      if [ -z "$want" ]; then echo "no pinned digest for $asset" >&2; exit 1; fi; \
+      got="$(sha256sum "/tmp/t/$asset" | cut -d' ' -f1)"; \
+      if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
+      case "$asset" in *.zip) unzip -q "/tmp/t/$asset" -d /tmp/t/x ;; *) tar -xzf "/tmp/t/$asset" -C /tmp/t/x ;; esac; \
+      find /tmp/t/x -type f -name "$name" -exec install -m 0755 {} /usr/local/bin/ \; ; \
+      [ -x "/usr/local/bin/$name" ] || { echo "$name not found in $asset" >&2; exit 1; }; \
+      rm -rf /tmp/t; }; \
+    case "$TARGETARCH" in \
+      amd64) FFUF_ARCH=amd64; FFUF_SUM="$FFUF_SHA256_AMD64"; SUBFINDER_SUM="$SUBFINDER_SHA256_AMD64" ;; \
+      arm64) FFUF_ARCH=arm64; FFUF_SUM="$FFUF_SHA256_ARM64"; SUBFINDER_SUM="$SUBFINDER_SHA256_ARM64" ;; \
+      *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    gh="https://github.com"; \
+    fetch "$gh/ffuf/ffuf/releases/download/$FFUF_VERSION" \
+      "ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" "$FFUF_SUM" ffuf; \
+    fetch "$gh/projectdiscovery/subfinder/releases/download/$SUBFINDER_VERSION" \
+      "subfinder_${SUBFINDER_VERSION#v}_linux_${TARGETARCH}.zip" "$SUBFINDER_SUM" subfinder; \
+    gobuster --version; \
+    nikto -Version 2>&1 | head -1; \
+    whatweb --version 2>&1 | head -1; \
+    wpscan --version 2>&1 | head -1; \
+    arjun --help >/dev/null 2>&1; \
+    jwt-tool --help >/dev/null 2>&1 || true; \
+    bloodhound-python --help >/dev/null 2>&1 || true; \
+    nxc --help >/dev/null 2>&1 || true; \
+    enum4linux-ng --help >/dev/null 2>&1 || true; \
+    smbmap --help >/dev/null 2>&1 || true; \
+    evil-winrm --help >/dev/null 2>&1 || true; \
+    hydra -h >/dev/null 2>&1; \
+    john --list=formats >/dev/null 2>&1 || true; \
+    hashcat --help >/dev/null 2>&1 || true; \
+    theHarvester --help >/dev/null 2>&1 || true; \
+    sherlock --help >/dev/null 2>&1 || true; \
+    maigret --help >/dev/null 2>&1 || true; \
+    holehe --help >/dev/null 2>&1 || true; \
+    h8mail --help >/dev/null 2>&1 || true; \
+    sublist3r -h >/dev/null 2>&1 || true; \
+    ffuf -V 2>&1 | head -1; \
+    subfinder -V 2>&1 | head -1; \
+    wc -l /usr/share/wordlists/rockyou.txt; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -g 10001 exec; \
     useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \

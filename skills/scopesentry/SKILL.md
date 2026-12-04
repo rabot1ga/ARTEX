@@ -361,6 +361,15 @@ Other types ignore `sort` and use the default time-based ordering.
 | Template/task creation failed | `template` must be a template ObjectID; `node` takes an online node name |
 | Queries slow/stuck | Add `filter.project` when you have a project; in search use `==` or `^` prefixes on indexed fields, use `=` sparingly; reduce `pageSize` |
 
+**Slow / local link**: every MCP call is a round-trip to the ScopeSentry
+server, so on a slow or metered connection minimize them. Scope every query
+with `filter.project` and a narrow `search` so the server returns only what
+you need, and keep `pageSize` small — request more pages only when the first
+page actually needs them. Batch independent reads into as few calls as
+possible, and prefer `count_assets` to confirm existence before pulling a
+full asset list. On a timeout, stop and retry the single call once rather
+than fanning out more queries that compete for the same slow link.
+
 
 ---
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -17,10 +18,12 @@ import (
 )
 
 // Deterministic ingestion of scanner output files (nmap -oX, nuclei -jsonl,
-// httpx -json, ffuf -of json). The rules are the bbot parser's: only typed
-// fields are read and validated, and every free-text field the target shapes
-// (banner, product, title, template name, extracted value) is kept only inside
-// one Go-quoted fact detail. It never reaches a summary, a notable
+// httpx -json, ffuf -of json, gobuster -o json, nikto -Format xml,
+// wpscan --format json, whatweb --log-json, arjun -o json). The rules are
+// the bbot parser's: only typed fields are read and validated, and every
+// free-text field the target shapes (banner, product, title, template name,
+// extracted value, nikto description, wpscan finding detail) is kept only
+// inside one Go-quoted fact detail. It never reaches a summary, a notable
 // item or an instruction.
 
 // scanNotableMax caps the notable items returned per type.
@@ -503,4 +506,599 @@ func (s *scanIngest) addFfuf(raw json.RawMessage) {
 	s.note("urls", fmt.Sprintf("%s %d", u, r.Status))
 	s.fact(fmt.Sprintf("ffuf: %s returned status %d, %d bytes, %d words, %d lines", u, r.Status, r.Length, r.Words, r.Lines),
 		map[string]any{"input": r.Input, "redirectlocation": stripUserinfo(r.Redirect)})
+}
+
+// ---- gobuster -o json ----
+
+type gobusterResult struct {
+	Path   string `json:"path"`
+	Status int    `json:"status"`
+	Size   int64  `json:"size"`
+	URL    string `json:"url"`
+}
+
+// readGobusterJSON walks the top-level object and decodes results[] one
+// element at a time, mirroring readFfufJSON. A file cut short keeps the
+// results read before the cut and is marked truncated.
+func readGobusterJSON(r io.Reader, s *scanIngest) error {
+	dec := json.NewDecoder(r)
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("not a JSON object")
+	}
+	err := func() error {
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if key != "results" {
+				var skip json.RawMessage
+				if err := dec.Decode(&skip); err != nil {
+					return err
+				}
+				continue
+			}
+			if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+				return errors.New("results is not an array")
+			}
+			for dec.More() {
+				var raw json.RawMessage
+				if err := dec.Decode(&raw); err != nil {
+					return err
+				}
+				s.addGobuster(raw)
+			}
+			if _, err := dec.Token(); err != nil { // ']'
+				return err
+			}
+		}
+		_, err := dec.Token() // '}'
+		return err
+	}()
+	if err != nil {
+		s.Truncated = true
+	}
+	return nil
+}
+
+func (s *scanIngest) addGobuster(raw json.RawMessage) {
+	var r gobusterResult
+	if s.full() {
+		return
+	}
+	if json.Unmarshal(raw, &r) != nil {
+		s.Skipped++
+		return
+	}
+	u, host := scanURL(r.URL)
+	if u == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	s.urls[u] = true
+	item := assetInputItem{Type: "service", URL: u}
+	if r.Status > 0 {
+		item.StatusCode = &r.Status
+	}
+	if r.Size > 0 {
+		item.ContentLength = &r.Size
+	}
+	s.Assets = append(s.Assets, item)
+	s.note("urls", fmt.Sprintf("%s %d", u, r.Status))
+	s.fact(fmt.Sprintf("gobuster: %s returned status %d, %d bytes", u, r.Status, r.Size),
+		map[string]any{"path": r.Path})
+}
+
+// ---- nikto -Format xml ----
+
+type niktoItem struct {
+	Method      string `xml:"method"`
+	URI         string `xml:"uri"`
+	Description string `xml:"description"`
+	OsvdbID     string `xml:"osvdbid"`
+	OsvdbType   string `xml:"osvdbtype"`
+}
+
+type niktoScanDetails struct {
+	TargetIP       string      `xml:"targetip"`
+	TargetHostname string      `xml:"targethostname"`
+	TargetPort     string      `xml:"targetport"`
+	TargetBanner   string      `xml:"targetbanner"`
+	Items          []niktoItem `xml:"item"`
+}
+
+type niktoDocument struct {
+	ScanDetails []niktoScanDetails `xml:"scandetails"`
+}
+
+// readNiktoXML decodes the whole document. Nikto files are small (one per
+// host); a file with no <nikto> root is refused.
+func readNiktoXML(r io.Reader, s *scanIngest) error {
+	data, err := io.ReadAll(io.LimitReader(r, scanMaxFileBytes))
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return errors.New("empty file")
+	}
+	// Quick root check without trusting the payload.
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	root := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			root = root || se.Name.Local == "nikto"
+			break
+		}
+	}
+	if !root {
+		return errors.New("no nikto element")
+	}
+	var doc niktoDocument
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	for _, sd := range doc.ScanDetails {
+		s.addNiktoScan(sd)
+	}
+	return nil
+}
+
+func (s *scanIngest) addNiktoScan(sd niktoScanDetails) {
+	host := scanHost(sd.TargetHostname)
+	if host == "" {
+		host = scanHost(sd.TargetIP)
+	}
+	if host == "" {
+		s.Skipped += len(sd.Items)
+		return
+	}
+	s.hosts[host] = true
+	port, _ := strconv.Atoi(strings.TrimSpace(sd.TargetPort))
+	for _, it := range sd.Items {
+		if s.full() {
+			return
+		}
+		// Rebuild the URL from typed fields only; the URI is target-shaped
+		// free text and is validated as a path, never trusted as a host.
+		uri := strings.TrimSpace(it.URI)
+		if uri == "" || !strings.HasPrefix(uri, "/") {
+			s.Skipped++
+			continue
+		}
+		// Reject URIs with userinfo or absolute URLs smuggled in.
+		if strings.Contains(uri, "://") || strings.Contains(uri, "@") {
+			s.Skipped++
+			continue
+		}
+		scheme := "http"
+		if port == 443 || port == 8443 {
+			scheme = "https"
+		}
+		hostPort := host
+		if port > 0 {
+			hostPort = net.JoinHostPort(host, strconv.Itoa(port))
+		}
+		u := scheme + "://" + hostPort + uri
+		clean, h := scanURL(u)
+		if clean == "" {
+			s.Skipped++
+			continue
+		}
+		s.Events++
+		s.hosts[h] = true
+		s.urls[clean] = true
+		s.Assets = append(s.Assets, assetInputItem{Type: "service", URL: clean})
+		method := bbotToken(it.Method)
+		if method == "" {
+			method = "GET"
+		}
+		s.note("results", fmt.Sprintf("nikto %s %s on %s", method, clean, h))
+		s.fact(fmt.Sprintf("nikto: %s %s on %s; unverified scanner result", method, clean, h),
+			map[string]any{"description": it.Description, "osvdbid": it.OsvdbID, "osvdbtype": it.OsvdbType,
+				"targetbanner": sd.TargetBanner, "targetip": sd.TargetIP})
+	}
+}
+
+// ---- wpscan --format json ----
+
+type wpscanFinding struct {
+	Type    string `json:"type"`
+	URL     string `json:"url"`
+	Details string `json:"details"`
+}
+
+type wpscanUser struct {
+	ID          int    `json:"id"`
+	Login       string `json:"login"`
+	DisplayName string `json:"display_name"`
+}
+
+type wpscanPlugin struct {
+	Slug     string `json:"slug"`
+	Location string `json:"location"`
+	Version  string `json:"version"`
+}
+
+type wpscanTheme struct {
+	Slug     string `json:"slug"`
+	Location string `json:"location"`
+	Version  string `json:"version"`
+}
+
+type wpscanResult struct {
+	TargetURL          string            `json:"target_url"`
+	EffectiveURL       string            `json:"effective_url"`
+	InterestingFindings []wpscanFinding  `json:"interesting_findings"`
+	Users              []wpscanUser      `json:"users"`
+	Plugins            []wpscanPlugin    `json:"plugins"`
+	Themes             []wpscanTheme     `json:"themes"`
+	ConfigBackups      []json.RawMessage `json:"config_backups"`
+	DBExports          []json.RawMessage `json:"db_exports"`
+}
+
+// readWpscanJSON decodes the single top-level object wpscan writes.
+func readWpscanJSON(r io.Reader, s *scanIngest) error {
+	data, err := io.ReadAll(io.LimitReader(r, scanMaxFileBytes))
+	if err != nil {
+		return err
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		return errors.New("not a JSON object")
+	}
+	var res wpscanResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		return err
+	}
+	s.addWpscan(res)
+	return nil
+}
+
+func (s *scanIngest) addWpscan(res wpscanResult) {
+	if s.full() {
+		return
+	}
+	target := res.EffectiveURL
+	if target == "" {
+		target = res.TargetURL
+	}
+	u, host := scanURL(target)
+	if u == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	s.urls[u] = true
+	s.Assets = append(s.Assets, assetInputItem{Type: "service", URL: u})
+	s.note("urls", u)
+	// Interesting findings: one fact per finding, typed summary only.
+	for _, f := range res.InterestingFindings {
+		if s.full() {
+			return
+		}
+		ftype := bbotToken(f.Type)
+		if ftype == "" {
+			s.Skipped++
+			continue
+		}
+		fu, _ := scanURL(f.URL)
+		if fu == "" {
+			fu = u
+		}
+		s.Events++
+		s.note("results", fmt.Sprintf("wpscan %s on %s", ftype, host))
+		s.fact(fmt.Sprintf("wpscan: %s on %s; unverified scanner result", ftype, host),
+			map[string]any{"url": stripUserinfo(f.URL), "details": f.Details})
+	}
+	// Users: login is target-shaped; keep it in detail, never in summary.
+	for _, usr := range res.Users {
+		if s.full() {
+			return
+		}
+		if usr.Login == "" {
+			s.Skipped++
+			continue
+		}
+		s.Events++
+		s.note("results", fmt.Sprintf("wpscan user %d on %s", usr.ID, host))
+		s.fact(fmt.Sprintf("wpscan: user id %d on %s", usr.ID, host),
+			map[string]any{"login": usr.Login, "display_name": usr.DisplayName})
+	}
+	// Plugins and themes: slug is validated as a token.
+	for _, p := range res.Plugins {
+		if s.full() {
+			return
+		}
+		slug := bbotToken(p.Slug)
+		if slug == "" {
+			s.Skipped++
+			continue
+		}
+		s.Events++
+		s.note("results", fmt.Sprintf("wpscan plugin %s on %s", slug, host))
+		s.fact(fmt.Sprintf("wpscan: plugin %s on %s", slug, host),
+			map[string]any{"location": stripUserinfo(p.Location), "version": p.Version})
+	}
+	for _, th := range res.Themes {
+		if s.full() {
+			return
+		}
+		slug := bbotToken(th.Slug)
+		if slug == "" {
+			s.Skipped++
+			continue
+		}
+		s.Events++
+		s.note("results", fmt.Sprintf("wpscan theme %s on %s", slug, host))
+		s.fact(fmt.Sprintf("wpscan: theme %s on %s", slug, host),
+			map[string]any{"location": stripUserinfo(th.Location), "version": th.Version})
+	}
+	// Config backups and DB exports are sensitive file listings: record
+	// their count as one fact, never the raw paths as assets.
+	if len(res.ConfigBackups) > 0 || len(res.DBExports) > 0 {
+		if s.full() {
+			return
+		}
+		s.Events++
+		s.note("results", fmt.Sprintf("wpscan %d config backups, %d db exports on %s", len(res.ConfigBackups), len(res.DBExports), host))
+		s.fact(fmt.Sprintf("wpscan: %d config backups and %d db exports on %s; unverified scanner result",
+			len(res.ConfigBackups), len(res.DBExports), host),
+			map[string]any{"config_backups": len(res.ConfigBackups), "db_exports": len(res.DBExports)})
+	}
+}
+
+// ---- whatweb --log-json ----
+
+type whatwebResult struct {
+	Target     string            `json:"target"`
+	HTTPStatus int               `json:"http_status"`
+	Plugins    map[string]any    `json:"plugins"`
+}
+
+// readWhatwebJSON decodes the JSON array whatweb writes with --log-json.
+func readWhatwebJSON(r io.Reader, s *scanIngest) error {
+	data, err := io.ReadAll(io.LimitReader(r, scanMaxFileBytes))
+	if err != nil {
+		return err
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '[' {
+		return errors.New("not a JSON array")
+	}
+	var results []whatwebResult
+	if err := json.Unmarshal(data, &results); err != nil {
+		return err
+	}
+	for _, res := range results {
+		s.addWhatweb(res)
+	}
+	return nil
+}
+
+func (s *scanIngest) addWhatweb(res whatwebResult) {
+	if s.full() {
+		return
+	}
+	u, host := scanURL(res.Target)
+	if u == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	s.urls[u] = true
+	item := assetInputItem{Type: "service", URL: u}
+	if res.HTTPStatus > 0 {
+		item.StatusCode = &res.HTTPStatus
+	}
+	// Technologies from plugin names (validated as tokens).
+	var techs []string
+	for name := range res.Plugins {
+		if tok := bbotToken(name); tok != "" {
+			techs = append(techs, tok)
+		}
+	}
+	if len(techs) > 0 {
+		item.Technologies = techs
+	}
+	s.Assets = append(s.Assets, item)
+	s.note("urls", fmt.Sprintf("%s %d", u, res.HTTPStatus))
+	s.fact(fmt.Sprintf("whatweb: %s responded with status %d", u, res.HTTPStatus),
+		map[string]any{"plugins": res.Plugins})
+}
+
+// ---- arjun -o json ----
+
+type arjunEntry struct {
+	Params  map[string][]string `json:"params"`
+	Methods []string            `json:"methods"`
+}
+
+// readArjunJSON decodes the object arjun writes: keys are URLs, values hold
+// params and methods.
+func readArjunJSON(r io.Reader, s *scanIngest) error {
+	data, err := io.ReadAll(io.LimitReader(r, scanMaxFileBytes))
+	if err != nil {
+		return err
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		return errors.New("not a JSON object")
+	}
+	var m map[string]arjunEntry
+	if err := json.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	// Deterministic order: sort keys.
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		s.addArjun(k, m[k])
+	}
+	return nil
+}
+
+func (s *scanIngest) addArjun(rawURL string, e arjunEntry) {
+	if s.full() {
+		return
+	}
+	u, host := scanURL(rawURL)
+	if u == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	s.urls[u] = true
+	s.Assets = append(s.Assets, assetInputItem{Type: "service", URL: u})
+	s.note("urls", u)
+	// Count params from typed fields only.
+	getCount, postCount := len(e.Params["get"]), len(e.Params["post"])
+	s.fact(fmt.Sprintf("arjun: %s has %d GET and %d POST parameters", u, getCount, postCount),
+		map[string]any{"params": e.Params, "methods": e.Methods})
+}
+
+// ---- bloodhound-python JSON ----
+
+type bloodhoundNode struct {
+	Properties struct {
+		ObjectID  string `json:"objectid"`
+		Type      string `json:"type"`
+		Name      string `json:"name"`
+		Enabled   bool   `json:"enabled"`
+		HighValue bool   `json:"highvalue"`
+	} `json:"Properties"`
+	Kind string `json:"Kind"`
+}
+
+type bloodhoundFile struct {
+	Meta struct {
+		Method string `json:"method"`
+		Type   string `json:"type"`
+		Count  int    `json:"count"`
+	} `json:"meta"`
+	Data []bloodhoundNode `json:"data"`
+}
+
+// bloodhoundType normalizes a BloodHound Kind/Type value (e.g.
+// "Domain Controller Account", "UserAccount", "GPO") to a single lowercase
+// token with underscores, so multi-word types survive bbotToken's charset
+// rule while arbitrary strings still cannot smuggle punctuation or
+// instruction-shaped text into a summary.
+func bloodhoundType(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == ' ' || r == '-' || r == '.':
+			b.WriteByte('_')
+		default:
+			return ""
+		}
+	}
+	return b.String()
+}
+
+// readBloodhoundJSON decodes one BloodHound JSON file (one of the files
+// inside bloodhound.zip). The agent unzips the archive first and ingests
+// each JSON file separately. AD principals are not asset types, so this
+// yields facts only: one summary fact with counts by type, plus one fact
+// per high-value principal. Names stay in the quoted detail, never in a
+// summary or notable item.
+func readBloodhoundJSON(r io.Reader, s *scanIngest) error {
+	data, err := io.ReadAll(io.LimitReader(r, scanMaxFileBytes))
+	if err != nil {
+		return err
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		return errors.New("not a JSON object")
+	}
+	var f bloodhoundFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return err
+	}
+	s.addBloodhound(f)
+	return nil
+}
+
+func (s *scanIngest) addBloodhound(f bloodhoundFile) {
+	if s.full() {
+		return
+	}
+	if len(f.Data) == 0 {
+		s.Skipped++
+		return
+	}
+	// Count by validated type token only.
+	counts := map[string]int{}
+	var highValue []bloodhoundNode
+	for _, n := range f.Data {
+		typ := bloodhoundType(n.Properties.Type)
+		if typ == "" {
+			typ = bloodhoundType(n.Kind)
+		}
+		if typ == "" {
+			s.Skipped++
+			continue
+		}
+		counts[typ]++
+		if n.Properties.HighValue {
+			highValue = append(highValue, n)
+		}
+	}
+	if len(counts) == 0 {
+		s.Skipped++
+		return
+	}
+	// Deterministic type list for the summary.
+	types := make([]string, 0, len(counts))
+	for typ := range counts {
+		types = append(types, typ)
+	}
+	sort.Strings(types)
+	var parts []string
+	for _, typ := range types {
+		parts = append(parts, fmt.Sprintf("%d %s", counts[typ], strings.ReplaceAll(typ, "_", " ")))
+	}
+	s.Events++
+	s.note("results", fmt.Sprintf("bloodhound %d high-value principals", len(highValue)))
+	s.fact(fmt.Sprintf("bloodhound: %s; %d high-value principals", strings.Join(parts, ", "), len(highValue)),
+		map[string]any{"counts": counts, "high_value": len(highValue)})
+	// One fact per high-value principal (capped by full()).
+	for _, n := range highValue {
+		if s.full() {
+			return
+		}
+		typ := bloodhoundType(n.Properties.Type)
+		if typ == "" {
+			typ = bloodhoundType(n.Kind)
+		}
+		if typ == "" {
+			s.Skipped++
+			continue
+		}
+		s.Events++
+		s.note("results", fmt.Sprintf("bloodhound high-value %s", typ))
+		s.fact(fmt.Sprintf("bloodhound: high-value %s", typ),
+			map[string]any{"name": n.Properties.Name, "objectid": n.Properties.ObjectID, "enabled": n.Properties.Enabled})
+	}
 }
