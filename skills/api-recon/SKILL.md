@@ -416,6 +416,7 @@ More fields and grep recipes in [reference.md](reference.md).
 - **Blind spots**: JSVMP, WASM, strict HMAC/mTLS → static + note limitations
 - **Parameter blind spots**: conditional coupling, hidden params, WASM payload assembly → "awaiting trigger" / "unreachable"
 - **Static is the safety net**: when runtime is blocked, static can still enumerate endpoints
+- **Slow / local link**: static harvest (`harvest_static.py`) is the cheapest path — it fetches the JS bundles once and extracts endpoints offline, spending far fewer requests than runtime. On a slow or metered link, lean on static first and narrow runtime coverage to the highest-value routes; raise per-request timeouts, reuse already-fetched bundles, and don't re-fetch a bundle the traffic log already captured (read it via `traffic_get`). If a fetch times out, record the block and continue with static rather than retrying the same request.
 
 ---
 

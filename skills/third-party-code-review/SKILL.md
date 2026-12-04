@@ -33,6 +33,11 @@ skill even when no approval prompt appears — the prompt is a backstop, not the
    ffuf, sqlmap, katana, dalfox, bbot, playwright; or a short script you write yourself).
 2. If you still need it, state in plain text, before the call: the exact URL, why you need it, and
    what you expect it to do.
+3. **Slow / local link**: a download is a network cost, so minimize it. Prefer a single pinned raw
+   file or a shallow/sparse fetch over a full `git clone`, and reuse anything already on disk
+   instead of re-fetching. On a slow or metered link, fetch only the smallest artifact that does
+   the job, and if the download times out, stop and retry the single call once rather than
+   fanning out alternative mirrors that compete for the same link.
 
 ## After an approved download, before executing
 1. Compute `sha256sum` of every downloaded file and check `$HOME/third-party-blocklist.txt`.

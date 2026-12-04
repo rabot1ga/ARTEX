@@ -168,12 +168,26 @@ LABEL org.opencontainers.image.title="ARTEX" \
       org.opencontainers.image.version="${ARTEX_VERSION}" \
       org.opencontainers.image.revision="${ARTEX_REVISION}"
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
+# Web arsenal (Phase 1): gobuster, nikto, whatweb, wpscan via apt; arjun via
+# pip; jwt-tool via git (not on PyPI). AD arsenal (Phase 2): impacket-scripts,
+# ldap-utils, smbclient via apt; bloodhound and smbmap via pip (pinned);
+# netexec and enum4linux-ng via pip from GitHub (not on PyPI); evil-winrm via
+# gem. Password-audit arsenal (Phase 3): hydra, john, hashcat via apt; rockyou
+# baked pinned (single list — SecLists as a whole is multi-GB). OSINT arsenal
+# (Phase 4): sherlock-project, maigret, holehe, h8mail, sublist3r via pip
+# (pinned); theHarvester pinned to GitHub tag 4.7.1. Mirrors Dockerfile.worker
+# so ARTEX_SANDBOX=off has the same tools as the sandboxed worker. Responder
+# is intentionally not baked (see ad-recon).
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
       arp-scan arping fping iproute2 netdiscover net-tools nfs-common \
       python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd \
       hashcat hydra john ncrack openssh-client ssh-audit sshpass \
+      build-essential \
+      gobuster nikto whatweb wpscan wordlists dirb \
+      impacket-scripts ldap-utils smbclient \
+      samba-common-bin \
     && rm -rf /var/lib/apt/lists/*
 # Python packages needed by agent-generated scripts
 RUN pip install --no-cache-dir --break-system-packages \
@@ -184,7 +198,48 @@ RUN pip install --no-cache-dir --break-system-packages \
       pyyaml==6.0.2 \
       jinja2==3.1.4 \
       colorama==0.4.6 \
-      tqdm==4.67.1
+      tqdm==4.67.1 \
+      arjun==2.2.7 \
+      bloodhound==1.9.0 \
+      smbmap==1.10.8 \
+      sherlock-project==0.16.2 \
+      maigret==0.6.7 \
+      holehe==1.61 \
+      h8mail==2.5.6 \
+      sublist3r==1.0
+# NetExec and enum4linux-ng are not on PyPI; install from GitHub.
+# TODO: pin to commit hashes/tags (same pattern as sqlmap above).
+RUN pip install --no-cache-dir --break-system-packages \
+      "git+https://github.com/Pennyw0rth/NetExec" \
+      "git+https://github.com/cddmp/enum4linux-ng" \
+    && gem install --no-document evil-winrm
+# theHarvester (Phase 4, OSINT): the PyPI 0.0.1 is a library without a CLI,
+# and the 4.x line needs Python >=3.12 (panel has 3.12, worker has 3.11 —
+# both are covered by tag 4.7.1). Pinned to the tag for a uniform CLI.
+RUN pip install --no-cache-dir --break-system-packages \
+      "git+https://github.com/laramies/theHarvester@4.7.1" \
+    && theHarvester --help >/dev/null 2>&1 || true
+# jwt-tool (ticarpi/jwt-tool): single-script repo, not on PyPI.
+# TODO: pin to a commit hash (same pattern as sqlmap above).
+RUN git clone --quiet --depth 1 https://github.com/ticarpi/jwt-tool /opt/jwt-tool \
+    && pip install --no-cache-dir --break-system-packages -r /opt/jwt-tool/requirements.txt \
+    && ln -s /opt/jwt-tool/jwt_tool.py /usr/local/bin/jwt-tool \
+    && chmod +x /usr/local/bin/jwt-tool
+# rockyou.txt (Phase 3, password audit): single pinned list, fetched from
+# danielmiessler/SecLists via a blob-filtered sparse clone. Both the tarball
+# and the extracted file are verified against pinned SHA-256 digests. The
+# full SecLists (multi-GB) is intentionally not baked.
+RUN set -eux; \
+    mkdir -p /usr/share/wordlists; \
+    git clone --quiet --depth 1 --filter=blob:none --sparse \
+      https://github.com/danielmiessler/SecLists /opt/seclists-src; \
+    cd /opt/seclists-src; \
+    git sparse-checkout set --skip-checks Passwords/Leaked-Databases/rockyou.txt.tar.gz; \
+    test "$(sha256sum Passwords/Leaked-Databases/rockyou.txt.tar.gz | cut -d' ' -f1)" = "47c070a029bcdb4cbd0e02c69fed136ef46dce4048ddbadf177daa5e885b8172"; \
+    tar -xzf Passwords/Leaked-Databases/rockyou.txt.tar.gz -C /usr/share/wordlists; \
+    test "$(sha256sum /usr/share/wordlists/rockyou.txt | cut -d' ' -f1)" = "6dfa76aa0e02303994fd1062d0ac983f0b69ece5474d85a5bba36362e19c1076"; \
+    rm -rf /opt/seclists-src; \
+    wc -l /usr/share/wordlists/rockyou.txt
 # Node 22 from the official nodejs.org tarball: bookworm's apt nodejs is 18,
 # Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
 # workflows. Verified against a digest pinned here rather than against the fetched

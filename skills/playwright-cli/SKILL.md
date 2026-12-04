@@ -154,6 +154,23 @@ playwright-cli unroute "**/*.jpg"
 playwright-cli unroute
 ```
 
+**Slow / local link**: a browser page pulls many sub-resources, which is
+expensive on a slow or metered connection. Use `route` to stub or block
+bandwidth-heavy resources you don't need (images, media, ads, analytics) so
+the page loads faster and spends less of the link:
+
+```bash
+# block images/media to cut page weight
+playwright-cli route "**/*.{jpg,jpeg,png,gif,webp,mp4,woff,woff2}" --status=404
+# after the page is loaded, unroute to restore normal behaviour
+playwright-cli unroute
+```
+
+Raise navigation timeouts, prefer a single focused page over many tabs, and
+reuse an already-open session (`playwright-cli open` on an existing context)
+rather than reloading from scratch. On a timeout, unroute and retry the one
+navigation once — do not fan out more page loads competing for the same link.
+
 ### DevTools
 
 ```bash

@@ -130,3 +130,10 @@ Record the scan id and output path in the task so every fact is traceable.
   via `-c` so runs stay reproducible.
 - If a scan's error.log shows a module failed, retry once without it instead
   of widening the scan.
+- **Slow / local link**: bbot's recursive graph can make many outbound calls.
+  On a slow or metered link, prefer Mode P (passive, zero-touch) and narrow
+  the module set to the few sources that answer the question, rather than the
+  full preset. Raise bbot's timeouts, keep `-t`/concurrency at the noise-profile
+  floor, and cap the scan to one in-scope seed at a time. If a module times out
+  or the link drops, stop the run, record the block, and continue with the
+  modules that already produced events instead of restarting the whole scan.
